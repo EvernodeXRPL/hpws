@@ -38,7 +38,7 @@
 #define POLL_TIMEOUT 2000 /* ms */ // This timeout has to account for the possible delays in communication via internet.
 #define CLIENT_SHUTDOWN_CYCLES 3
 #define CLIENT_SHUTDOWN_FINAL_TIMEOUT 5000 /* microseconds */
-#define HPWS_VERSION "0.9.0"
+#define HPWS_VERSION "0.9.1"
 #define POW_DIFFICULTY 5
 #define UDP_MSG_INIT 1
 #define UDP_MSG_VISA_REQ 2
@@ -229,7 +229,8 @@ int main(int argc, char **argv)
         ws_sent_close_frame = 0, ws_received_close_frame = 0,
         ws_payload_upto = 0, ws_preliminary_size = 0, ws_read_result = 0,
         ws_back_read = 0, ws_header_back_read = 0, ws_pending_read = 0,
-        ws_multi_frame_bytes = 0, ws_masking_flag = 0, ws_header_bytes_read = 0;
+        ws_multi_frame_bytes = 0, ws_masking_flag = 0, ws_header_bytes_read = 0,
+        ws_handshake_len = 0, ws_handshake_idle_cycles = 0;
     unsigned char ws_buf_header[14];
     char* ws_buffer[4];
     int ws_buffer_fd[4] = {-1, -1, -1, -1};
@@ -741,10 +742,15 @@ int main(int argc, char **argv)
                 int total_read = 0;
                 while(total_read < VISA_PACKET_SIZE) {
                     int r = read(client_fd, visa_msg_buf + total_read, VISA_PACKET_SIZE - total_read);
-                    if (r <= 0) {
+                    if (r < 0) {
+                        if (errno == EINTR)
+                            continue;
                         if (errno == EAGAIN || errno == EWOULDBLOCK) {
                             GOTO_ERROR("read visa id timeout", force_closed);
                         }
+                        GOTO_ERROR("read visa id failed", force_closed);
+                    }
+                    if (r == 0) {
                         GOTO_ERROR("read visa id failed", force_closed);
                     }
                     total_read += r;
@@ -1240,6 +1246,8 @@ int main(int argc, char **argv)
             // this is a timeout condition
             if (!SSL_is_init_finished(ssl))
                 GOTO_ERROR("ssl handshake timed out", ssl_error);
+            if (ws_state == 0 && ++ws_handshake_idle_cycles > 15)
+                GOTO_ERROR("ws handshake timed out", ws_handshake_error);
             continue;
         }
 
@@ -1302,6 +1310,8 @@ int main(int argc, char **argv)
                     int n = SSL_do_handshake(ssl);
                     int e = SSL_get_error(ssl, n);
                     SSL_FLUSH_OUT()
+                    if (n <= 0 && SSL_FAILED(e))
+                        GOTO_ERROR("ssl handshake failed", ssl_error);
                 }
             }
 
@@ -1439,34 +1449,49 @@ int main(int argc, char **argv)
                     // in this state we are server waiting for an upgrade request from client
                     if ( ws_state == 0 )
                     {
-                        // fetches the full header
-                        int total = 0;
-                        while (total < ws_buffer_length - 1) {
+                        // Accumulate the full HTTP upgrade header across non-blocking poll()
+                        // iterations until "\r\n\r\n" arrives, respecting WANT_READ/WANT_WRITE.
+                        const int64_t ws_handshake_cap = (ws_buffer_length - 1 < 16384 ? ws_buffer_length - 1 : 16384);
+                        int found_end = 0;
+                        while (ws_handshake_len < ws_handshake_cap) {
                             int r = SSL_read(ssl,
-                                ws_buf_decode + total,
-                                ws_buffer_length - 1 - total);
+                                ws_buf_decode + ws_handshake_len,
+                                (int)(ws_handshake_cap - ws_handshake_len));
 
                             if (r <= 0) {
                                 int err = SSL_get_error(ssl, r);
-                                fprintf(stderr, "SSL_read error during handshake: %d\n", err);
+                                if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                                    SSL_FLUSH_OUT()
+                                    goto skip_ws;
+                                }
+                                if (err == SSL_ERROR_ZERO_RETURN)
+                                    goto client_closed;
+                                fprintf(stderr, "[HPWS.C PID+%08X] SSL_read error during handshake: %d\n", my_pid, err);
                                 goto client_closed;
                             }
 
-                            total += r;
-                            ws_buf_decode[total] = 0;
+                            ws_handshake_idle_cycles = 0;
+                            ws_handshake_len += r;
+                            ws_buf_decode[ws_handshake_len] = '\0';
 
                             if (strstr(ws_buf_decode, "\r\n\r\n")) {
+                                found_end = 1;
                                 break;
                             }
                         }
 
-                        bytes_read = total;
+                        if (!found_end)
+                            GOTO_ERROR("websocket header too large or incomplete", ws_handshake_error);
+
+                        bytes_read = ws_handshake_len;
+                        ws_handshake_len = 0;
+                        ws_handshake_idle_cycles = 0;
 
                         if (DEBUG)
-                            fprintf(stderr, "[HPWS.C PID+%08X] ws_state -2: bytes read: %d\n", my_pid, bytes_read);
+                            fprintf(stderr, "[HPWS.C PID+%08X] ws_state 0: bytes read: %ld\n", my_pid, bytes_read);
                         if (bytes_read <= 0)
                             goto skip_ws;
-                        ws_buf_decode[bytes_read-1] = '\0';
+                        ws_buf_decode[bytes_read] = '\0';
 
                         static char to_find[] = "Sec-WebSocket-Key:";
                         static char magic_string[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
